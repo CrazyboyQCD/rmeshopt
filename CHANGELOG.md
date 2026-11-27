@@ -5,6 +5,8 @@ All notable changes to this crate are documented in this file, in the spirit of
 
 ## [Unreleased]
 
+## [0.1.4] - 2026-11-27
+
 ### Changed
 
 - Simplifier: no input clones in `simplify`, `simplify_with_attributes`; `destination` may exceed `index_count`.
