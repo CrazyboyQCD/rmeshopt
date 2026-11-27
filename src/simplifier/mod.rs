@@ -40,6 +40,15 @@ pub use sloppy::{simplify_scale, simplify_sloppy};
 
 use simplify::{SIMPLIFY_INTERNAL_SOLVE, simplify_edge};
 
+// upstream: `result = destination; if (result != indices) memcpy(...)` — the
+// caller's destination doubles as the working buffer, so it only needs room
+// for index_count elements
+fn as_working_buffer<'d>(destination: &'d mut [u32], indices: &[u32]) -> &'d mut [u32] {
+    let result = &mut destination[..indices.len()];
+    result.copy_from_slice(indices);
+    result
+}
+
 /// Upstream: `meshopt_simplify`. Reduces the triangle count towards
 /// `target_index_count`, stopping early on topology restrictions or when the
 /// quadric error exceeds `target_error` (relative to mesh extents unless
@@ -60,16 +69,12 @@ pub fn simplify(
     debug_assert!(options & SIMPLIFY_INTERNAL_SOLVE == 0); // use simplify_with_update instead
 
     let index_count = indices.len();
-    let mut result = indices.to_vec();
+    let result = as_working_buffer(destination, indices);
 
-    // the driver writes back moved vertices only for the WithUpdate path; the
-    // clone keeps the caller's buffer read-only as upstream's const contract
-    let mut positions = vertex_positions.to_vec();
-
-    let written = simplify_edge(
-        &mut result,
+    let (written, _) = simplify_edge(
+        result,
         index_count,
-        &mut positions,
+        vertex_positions,
         vertex_count,
         vertex_positions_stride,
         None,
@@ -81,8 +86,6 @@ pub fn simplify(
         options,
         result_error,
     );
-
-    destination.copy_from_slice(&result);
 
     written
 }
@@ -109,17 +112,15 @@ pub fn simplify_with_attributes(
     debug_assert!(options & SIMPLIFY_INTERNAL_SOLVE == 0); // use simplify_with_update instead
 
     let index_count = indices.len();
-    let mut result = indices.to_vec();
-    let mut positions = vertex_positions.to_vec();
-    let mut attributes = vertex_attributes.to_vec();
+    let result = as_working_buffer(destination, indices);
 
-    let written = simplify_edge(
-        &mut result,
+    let (written, _) = simplify_edge(
+        result,
         index_count,
-        &mut positions,
+        vertex_positions,
         vertex_count,
         vertex_positions_stride,
-        Some(&mut attributes),
+        Some(vertex_attributes),
         vertex_attributes_stride,
         attribute_weights,
         vertex_lock,
@@ -128,8 +129,6 @@ pub fn simplify_with_attributes(
         options,
         result_error,
     );
-
-    destination.copy_from_slice(&result);
 
     written
 }
@@ -154,13 +153,13 @@ pub fn simplify_with_update(
 ) -> usize {
     let index_count = indices.len();
 
-    simplify_edge(
+    let (written, update) = simplify_edge(
         indices,
         index_count,
         vertex_positions,
         vertex_count,
         vertex_positions_stride,
-        Some(vertex_attributes),
+        Some(&*vertex_attributes),
         vertex_attributes_stride,
         attribute_weights,
         vertex_lock,
@@ -168,5 +167,19 @@ pub fn simplify_with_update(
         target_error,
         options | SIMPLIFY_INTERNAL_SOLVE,
         result_error,
-    )
+    );
+
+    // SIMPLIFY_INTERNAL_SOLVE is set above, so the solved state is always present
+    if let Some(update) = update {
+        update.finalize(
+            vertex_positions,
+            vertex_positions_stride,
+            vertex_attributes,
+            vertex_attributes_stride,
+            attribute_weights,
+            vertex_lock,
+        );
+    }
+
+    written
 }

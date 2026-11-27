@@ -5,6 +5,7 @@
 //! The `meshopt_SimplifyInternalDebug` visualization path is not ported: it is
 //! unreachable from any public entry point upstream ("do not use").
 
+use super::Vector3;
 use super::adjacency::{
     EdgeAdjacency, build_position_remap, build_sparse_remap, classify_vertices, finalize_vertices,
     rescale_attributes, rescale_positions,
@@ -53,15 +54,66 @@ pub const SIMPLIFY_VERTEX_PRIORITY: u8 = 1 << 2;
 // internal option bit; set by simplifyWithUpdate (upstream anonymous enum)
 pub(crate) const SIMPLIFY_INTERNAL_SOLVE: u32 = 1 << 29;
 
+/// Solved vertex state handed to the `simplify_with_update` caller, which
+/// owns the only mutable position/attribute buffers. Upstream instead
+/// `const_cast`s the const input pointers and runs `finalizeVertices` inside
+/// `meshopt_simplifyEdge`; keeping the write-back out of the driver lets the
+/// read-only entry points share the caller's buffers without cloning them.
+pub(crate) struct VertexUpdate {
+    vertex_count: usize,
+    attribute_count: usize,
+    positions: Vec<Vector3>,
+    attributes: Vec<f32>,
+    sparse_remap: Option<Vec<u32>>,
+    attribute_remap: [u32; K_MAX_ATTRIBUTES],
+    scale: f32,
+    offset: [f32; 3],
+    kind: Vec<u8>,
+    update: Vec<u8>,
+}
+
+impl VertexUpdate {
+    // Upstream: the `finalizeVertices` call in the `meshopt_SimplifyInternalSolve`
+    // branch of `meshopt_simplifyEdge`.
+    pub(crate) fn finalize(
+        &self,
+        vertex_positions_data: &mut [f32],
+        vertex_positions_stride: usize,
+        vertex_attributes_data: &mut [f32],
+        vertex_attributes_stride: usize,
+        attribute_weights: &[f32],
+        vertex_lock: Option<&[u8]>,
+    ) {
+        finalize_vertices(
+            vertex_positions_data,
+            vertex_positions_stride,
+            vertex_attributes_data,
+            vertex_attributes_stride,
+            attribute_weights,
+            self.attribute_count,
+            self.vertex_count,
+            &self.positions,
+            &self.attributes,
+            self.sparse_remap.as_deref(),
+            &self.attribute_remap,
+            self.scale,
+            &self.offset,
+            &self.kind,
+            &self.update,
+            vertex_lock,
+        );
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 #[allow(clippy::needless_range_loop)]
 pub(crate) fn simplify_edge(
     result: &mut [u32],
     index_count: usize,
-    vertex_positions_data: &mut [f32],
+    vertex_positions_data: &[f32],
     vertex_count: usize,
     vertex_positions_stride: usize,
-    vertex_attributes_data: Option<&mut [f32]>,
+    vertex_attributes_data: Option<&[f32]>,
     vertex_attributes_stride: usize,
     attribute_weights: &[f32],
     vertex_lock: Option<&[u8]>,
@@ -69,7 +121,7 @@ pub(crate) fn simplify_edge(
     target_error: f32,
     options: u32,
     out_result_error: Option<&mut f32>,
-) -> usize {
+) -> (usize, Option<VertexUpdate>) {
     debug_assert!(index_count.is_multiple_of(3));
     debug_assert!((12..=256).contains(&vertex_positions_stride));
     debug_assert!(vertex_positions_stride.is_multiple_of(4));
@@ -145,7 +197,7 @@ pub(crate) fn simplify_edge(
     let mut vertex_attributes: Vec<f32> = Vec::new();
     let mut attribute_remap = [0u32; K_MAX_ATTRIBUTES];
 
-    if let Some(attrs) = vertex_attributes_data.as_deref() {
+    if let Some(attrs) = vertex_attributes_data {
         // remap attributes to only include ones with weight > 0 to minimize memory/compute overhead for quadrics
         let mut attributes_used = 0usize;
         for (i, &w) in attribute_weights.iter().enumerate() {
@@ -279,8 +331,7 @@ pub(crate) fn simplify_edge(
         Collapse {
             v0: 0,
             v1: 0,
-            bidi: 0,
-            error: 0.0
+            error: 0.0,
         };
         collapse_capacity
     ];
@@ -487,8 +538,10 @@ pub(crate) fn simplify_edge(
     }
 
     // if solve is requested, update input buffers destructively from internal data
+    // (the write-back itself is left to the caller through VertexUpdate)
+    let mut vertex_update: Vec<u8> = Vec::new();
     if options & SIMPLIFY_INTERNAL_SOLVE != 0 {
-        let mut vertex_update = vec![0u8; vertex_count_current];
+        vertex_update = vec![0u8; vertex_count_current];
 
         // limit quadric solve to vertices that are still used in the result
         for i in 0..result_count {
@@ -543,26 +596,6 @@ pub(crate) fn simplify_edge(
                 &vertex_update,
             );
         }
-
-        let mut empty_attributes: [f32; 0] = [];
-        finalize_vertices(
-            vertex_positions_data,
-            vertex_positions_stride,
-            vertex_attributes_data.unwrap_or(&mut empty_attributes),
-            vertex_attributes_stride,
-            attribute_weights,
-            attribute_count,
-            vertex_count_current,
-            &vertex_positions,
-            &vertex_attributes,
-            sparse,
-            &attribute_remap,
-            vertex_scale,
-            &vertex_offset,
-            &vertex_kind,
-            &vertex_update,
-            vertex_lock,
-        );
     }
 
     // convert resulting indices back into the dense space of the larger mesh
@@ -577,7 +610,25 @@ pub(crate) fn simplify_edge(
         *re = math::sqrt(result_error) * error_scale;
     }
 
-    result_count
+    // collected after the loop above, which still borrows sparse_remap
+    let update = if options & SIMPLIFY_INTERNAL_SOLVE != 0 {
+        Some(VertexUpdate {
+            vertex_count: vertex_count_current,
+            attribute_count,
+            positions: vertex_positions,
+            attributes: vertex_attributes,
+            sparse_remap,
+            attribute_remap,
+            scale: vertex_scale,
+            offset: vertex_offset,
+            kind: vertex_kind,
+            update: vertex_update,
+        })
+    } else {
+        None
+    };
+
+    (result_count, update)
 }
 
 #[cfg(test)]
@@ -857,5 +908,87 @@ mod tests {
             case += 1;
         }
         assert_eq!(case, 3);
+    }
+
+    // upstream: "destination must contain enough space for the target index
+    // buffer, worst case is index_count elements"
+    #[test]
+    fn destination_may_exceed_index_count() {
+        // 3x3 grid (8 triangles) with a raised center vertex so collapses have
+        // an error to rank
+        let vertex_count = 9;
+        let mut positions = Vec::new();
+        for y in 0..3 {
+            for x in 0..3 {
+                let z = if (x, y) == (1, 1) { 1.0 } else { 0.0 };
+                positions.extend_from_slice(&[x as f32, y as f32, z]);
+            }
+        }
+        let mut indices = Vec::new();
+        for y in 0..2 {
+            for x in 0..2 {
+                let v00 = (y * 3 + x) as u32;
+                let v10 = v00 + 1;
+                let v01 = v00 + 3;
+                let v11 = v01 + 1;
+                indices.extend_from_slice(&[v00, v10, v11, v00, v11, v01]);
+            }
+        }
+        let attributes: Vec<f32> = positions
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .flat_map(|p| [p[0] * 0.5, p[2]])
+            .collect();
+        let weights = [1.0f32, 0.25];
+        let index_count = indices.len();
+
+        for with_attributes in [false, true] {
+            let run = |destination: &mut [u32], error: &mut f32| {
+                if with_attributes {
+                    simplify_with_attributes(
+                        destination,
+                        &indices,
+                        &positions,
+                        vertex_count,
+                        12,
+                        &attributes,
+                        8,
+                        &weights,
+                        None,
+                        index_count / 2,
+                        1.0,
+                        0,
+                        Some(error),
+                    )
+                } else {
+                    simplify(
+                        destination,
+                        &indices,
+                        &positions,
+                        vertex_count,
+                        12,
+                        index_count / 2,
+                        1.0,
+                        0,
+                        Some(error),
+                    )
+                }
+            };
+
+            let mut exact = vec![0xeeu32; index_count];
+            let mut padded = vec![0xeeu32; index_count + 7];
+            let mut exact_error = 0.0f32;
+            let mut padded_error = 0.0f32;
+
+            let exact_count = run(&mut exact, &mut exact_error);
+            let padded_count = run(&mut padded, &mut padded_error);
+
+            assert!(exact_count < index_count, "mesh must simplify");
+            assert_eq!(padded_count, exact_count);
+            assert_eq!(padded_error, exact_error);
+            assert_eq!(&padded[..index_count], &exact[..]);
+            assert!(padded[index_count..].iter().all(|&i| i == 0xee));
+        }
     }
 }

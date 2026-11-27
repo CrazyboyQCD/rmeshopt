@@ -8,19 +8,19 @@ use super::adjacency::{
     KIND_MANIFOLD, KIND_SEAM,
 };
 use super::quadric::{
-    K_MAX_ATTRIBUTES, Quadric, QuadricGrad, quadric_add, quadric_add_grad, quadric_add_grad_n,
-    quadric_error, quadric_error_attr, quadric_from_triangle_edge,
+    Quadric, QuadricGrad, quadric_add, quadric_add_grad, quadric_error, quadric_error_attr,
+    quadric_from_triangle_edge,
 };
 use super::{EMPTY_SLOT, Vector3};
 use crate::math;
 
+/// Upstream `Collapse`: `v0`, `v1` and a union of `bidi`/`error`. `error`
+/// carries the bidirectional tag (1.0 / 0.0) from picking until ranking
+/// overwrites it, which keeps the struct at upstream's 12 bytes.
 #[derive(Clone, Copy)]
 pub(crate) struct Collapse {
     pub(crate) v0: u32,
     pub(crate) v1: u32,
-    pub(crate) bidi: u32,
-    // upstream stores error/bidi in a union; bidi is only read during ranking,
-    // before error is written, so separate fields preserve the semantics
     pub(crate) error: f32,
 }
 
@@ -278,8 +278,7 @@ pub(crate) fn pick_edge_collapses(
                 collapses[collapse_count] = Collapse {
                     v0: i0,
                     v1: i1,
-                    bidi: 1,
-                    error: 0.0,
+                    error: 1.0, // bidi tag, parked in the error slot (upstream union)
                 };
                 collapse_count += 1;
             } else {
@@ -293,7 +292,6 @@ pub(crate) fn pick_edge_collapses(
                 collapses[collapse_count] = Collapse {
                     v0: e0,
                     v1: e1,
-                    bidi: 0,
                     error: 0.0,
                 };
                 collapse_count += 1;
@@ -325,7 +323,9 @@ pub(crate) fn rank_edge_collapses(
 
         let i0 = c.v0;
         let i1 = c.v1;
-        let bidi = c.bidi != 0;
+
+        // bidi tag still parked in the error slot (upstream union); replaced below
+        let bidi = c.error != 0.0;
 
         let mut ei = quadric_error(
             &vertex_quadrics[remap[i0 as usize] as usize],
@@ -677,14 +677,12 @@ pub(crate) fn update_quadrics(
             let src = aq[i0 as usize];
             quadric_add(&mut aq[i1 as usize], &src);
 
-            let mut src = [QuadricGrad::ZERO; K_MAX_ATTRIBUTES];
-            src[..attribute_count]
-                .copy_from_slice(&ag[i0 as usize * attribute_count..][..attribute_count]);
-            quadric_add_grad_n(
-                &mut ag[i1 as usize * attribute_count..],
-                &src,
-                attribute_count,
-            );
+            // i0 != i1, so the source and destination ranges are disjoint; indexing
+            // element-wise avoids borrowing ag twice and needs no temporary copy
+            for k in 0..attribute_count {
+                let src = ag[i0 as usize * attribute_count + k];
+                quadric_add_grad(&mut ag[i1 as usize * attribute_count + k], &src);
+            }
 
             if i0 == r0 {
                 // when attributes are used, distance error needs to be recomputed as collapses don't track it; it is safe to do this after the quadric adjustment
@@ -890,24 +888,27 @@ mod tests {
     }
 
     #[test]
+    fn collapse_layout_matches_upstream() {
+        // upstream: v0, v1 and a union of bidi/error
+        assert_eq!(core::mem::size_of::<Collapse>(), 12);
+    }
+
+    #[test]
     fn sort_edge_collapses_orders_by_error() {
         let collapses = [
             Collapse {
                 v0: 0,
                 v1: 1,
-                bidi: 0,
                 error: 1.0,
             },
             Collapse {
                 v0: 2,
                 v1: 3,
-                bidi: 0,
                 error: 0.5,
             },
             Collapse {
                 v0: 4,
                 v1: 5,
-                bidi: 0,
                 error: 2.0,
             },
         ];

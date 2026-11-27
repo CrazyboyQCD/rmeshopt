@@ -5,6 +5,12 @@ All notable changes to this crate are documented in this file, in the spirit of
 
 ## [Unreleased]
 
+### Changed
+
+- Simplifier: no input clones in `simplify`, `simplify_with_attributes`; `destination` may exceed `index_count`.
+- Clusterizer: kd-tree node packed to the upstream 8 bytes.
+- Simplifier: collapse record packed to the upstream 12 bytes, attribute gradient updates without temporary copies.
+
 ## [0.1.3] - 2026-10-22
 
 ### Changed

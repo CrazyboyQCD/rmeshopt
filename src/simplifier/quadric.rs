@@ -6,7 +6,6 @@ use super::Vector3;
 use super::adjacency::{KIND_BORDER, KIND_COMPLEX, KIND_FRINGE, KIND_MANIFOLD, KIND_SEAM};
 use super::simplify::{SIMPLIFY_REGULARIZE, SIMPLIFY_REGULARIZE_LIGHT, SIMPLIFY_VERTEX_PRIORITY};
 use crate::math;
-use alloc::vec;
 
 pub(crate) const K_MAX_ATTRIBUTES: usize = 32;
 
@@ -703,13 +702,16 @@ pub(crate) fn fill_attribute_quadrics(
     vertex_attributes: &[f32],
     attribute_count: usize,
 ) {
+    debug_assert!(attribute_count <= K_MAX_ATTRIBUTES);
+
     let mut qa = Quadric::ZERO;
-    let mut g = vec![QuadricGrad::ZERO; attribute_count];
+    // upstream declares QuadricGrad G[kMaxAttributes] on the stack
+    let mut g = [QuadricGrad::ZERO; K_MAX_ATTRIBUTES];
 
     for &[i0, i1, i2] in &indices.as_chunks::<3>().0[..index_count / 3] {
         quadric_from_attributes(
             &mut qa,
-            &mut g,
+            &mut g[..attribute_count],
             vertex_positions[i0 as usize],
             vertex_positions[i1 as usize],
             vertex_positions[i2 as usize],

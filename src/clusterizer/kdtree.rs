@@ -3,26 +3,62 @@
 
 use super::meshlets::{Cone, MESHLET_MAX_TREE_DEPTH};
 
+/// Upstream `KDNode`: a union of `split`/`index` plus `axis : 2` and
+/// `children : 30` bit-fields, which keeps the node at 8 bytes.
 #[derive(Clone, Copy)]
 pub(crate) struct KDNode {
-    pub index: u32,
-    pub split: f32,
+    // split bits for branches, point index for leaves (upstream union)
+    word: u32,
     // leaves: axis = 3, children = number of points including this one
     // branches: axis != 3, left subtree = skip 1, right subtree = skip 1+children
-    pub axis: u32,
-    pub children: u32,
+    // axis in the low 2 bits, children in the upper 30 (upstream bit-fields)
+    packed: u32,
 }
 
 impl KDNode {
     const LEAF: u32 = 3;
 
     pub fn zero() -> KDNode {
+        KDNode { word: 0, packed: 0 }
+    }
+
+    // Upstream: `node.index = ..; node.axis = 3; node.children = ..`
+    fn leaf(index: u32, children: u32) -> KDNode {
+        let mut node = KDNode {
+            word: index,
+            packed: Self::LEAF,
+        };
+        node.set_children(children);
+        node
+    }
+
+    // Upstream: `node.split = ..; node.axis = ..`
+    fn branch(split: f32, axis: u32) -> KDNode {
         KDNode {
-            index: 0,
-            split: 0.0,
-            axis: 0,
-            children: 0,
+            word: split.to_bits(),
+            packed: axis,
         }
+    }
+
+    fn index(&self) -> u32 {
+        self.word
+    }
+
+    fn split(&self) -> f32 {
+        f32::from_bits(self.word)
+    }
+
+    fn axis(&self) -> u32 {
+        self.packed & 0b11
+    }
+
+    fn children(&self) -> u32 {
+        self.packed >> 2
+    }
+
+    // like the upstream bit-field, the store keeps axis and truncates children to 30 bits
+    fn set_children(&mut self, children: u32) {
+        self.packed = self.axis() | (children & 0x3fff_ffff) << 2;
     }
 }
 
@@ -54,21 +90,12 @@ fn cone_coord(point: &Cone, axis: usize) -> f32 {
 fn kdtree_build_leaf(offset: usize, nodes: &mut [KDNode], indices: &[u32], count: usize) -> usize {
     debug_assert!(offset + count <= nodes.len());
 
-    nodes[offset] = KDNode {
-        index: indices[0],
-        split: 0.0,
-        axis: KDNode::LEAF,
-        children: count as u32,
-    };
+    nodes[offset] = KDNode::leaf(indices[0], count as u32);
 
     // all remaining points are stored in nodes immediately following the leaf
     for i in 1..count {
-        nodes[offset + i] = KDNode {
-            index: indices[i],
-            split: 0.0,
-            axis: KDNode::LEAF,
-            children: 0x3fff_ffff, // bogus value to prevent misuse
-        };
+        // bogus value to prevent misuse
+        nodes[offset + i] = KDNode::leaf(indices[i], 0x3fff_ffff);
     }
 
     offset + count
@@ -129,12 +156,7 @@ pub(crate) fn kdtree_build(
         return kdtree_build_leaf(offset, nodes, indices, count);
     }
 
-    nodes[offset] = KDNode {
-        index: 0,
-        split,
-        axis: axis as u32,
-        children: 0,
-    };
+    nodes[offset] = KDNode::branch(split, axis as u32);
 
     // left subtree is right after our node
     let next_offset = kdtree_build(
@@ -149,7 +171,7 @@ pub(crate) fn kdtree_build(
 
     // distance to the right subtree is represented explicitly
     debug_assert!(next_offset - offset > 1);
-    nodes[offset].children = (next_offset - offset - 1) as u32;
+    nodes[offset].set_children((next_offset - offset - 1) as u32);
 
     kdtree_build(
         next_offset,
@@ -171,16 +193,18 @@ pub(crate) fn kdtree_nearest(
     result: &mut u32,
     limit: &mut f32,
 ) {
-    if nodes[root].children == 0 {
+    let node = nodes[root];
+
+    if node.children() == 0 {
         return;
     }
 
-    if nodes[root].axis == KDNode::LEAF {
+    if node.axis() == KDNode::LEAF {
         // leaf
         let mut inactive = true;
 
-        for i in 0..nodes[root].children as usize {
-            let index = nodes[root + i].index;
+        for i in 0..node.children() as usize {
+            let index = nodes[root + i].index();
 
             if emitted_flags[index as usize] != 0 {
                 continue;
@@ -203,20 +227,20 @@ pub(crate) fn kdtree_nearest(
 
         // deactivate leaves that no longer have items to emit
         if inactive {
-            nodes[root].children = 0;
+            nodes[root].set_children(0);
         }
     } else {
         // branch; we order recursion to process the node that search position is in first
-        let axis = nodes[root].axis as usize;
-        let children = nodes[root].children as usize;
-        let delta = position[axis] - nodes[root].split;
+        let axis = node.axis() as usize;
+        let children = node.children() as usize;
+        let delta = position[axis] - node.split();
         let first = if delta <= 0.0 { 0 } else { children };
         let second = first ^ children;
 
         // deactivate branches that no longer have items to emit to accelerate traversal
         // note that we do this *before* recursing which delays deactivation but keeps tail calls
-        if nodes[root + 1 + first].children | nodes[root + 1 + second].children == 0 {
-            nodes[root].children = 0;
+        if nodes[root + 1 + first].children() | nodes[root + 1 + second].children() == 0 {
+            nodes[root].set_children(0);
         }
 
         // recursion depth is bounded by tree depth (which is limited by construction)
@@ -242,5 +266,33 @@ pub(crate) fn kdtree_nearest(
                 limit,
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    // Upstream entry points covered: none (internal kd-tree; pinned through
+    // the meshlet fixtures).
+    use super::*;
+
+    #[test]
+    fn node_layout_matches_upstream() {
+        // upstream: union { float split; unsigned int index; } + axis:2 + children:30
+        assert_eq!(core::mem::size_of::<KDNode>(), 8);
+
+        let leaf = KDNode::leaf(7, 3);
+        assert_eq!(
+            (leaf.axis(), leaf.children(), leaf.index()),
+            (KDNode::LEAF, 3, 7)
+        );
+
+        let mut branch = KDNode::branch(-1.25, 2);
+        assert_eq!((branch.axis(), branch.split()), (2, -1.25));
+
+        // storing children keeps the axis and truncates to 30 bits like the bit-field
+        branch.set_children(0x3fff_ffff);
+        assert_eq!((branch.axis(), branch.children()), (2, 0x3fff_ffff));
+        branch.set_children(0);
+        assert_eq!((branch.axis(), branch.children()), (2, 0));
     }
 }
